@@ -1,0 +1,331 @@
+"""Testes automatizados para o simulador de controladoras Open Protocol."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+from openprotocol_simulator.controller import ControllerConfig, SimulatedController
+from openprotocol_simulator.generator import RandomTighteningGenerator
+from openprotocol_simulator.main import build_argument_parser, build_configs_from_args
+from openprotocol_simulator.protocol import (
+    HEADER_LENGTH,
+    OpenProtocolFrame,
+    OpenProtocolHeader,
+    build_ascii_frame,
+    build_mid0061,
+    build_mid0900,
+    extract_frames,
+)
+
+
+def _build_mid0001(revision: int = 6) -> bytes:
+    return build_ascii_frame(1, "", revision=revision)
+
+
+def _parse_mid0900_trace_type(frame: OpenProtocolFrame) -> int:
+    # 10 (id) + 19 (ts) + 3 (count='001') + 17 (var header) + 3 (coeff len='003') = 52
+    return int(frame.ascii_payload[52:54])
+
+
+def _build_mid0008(subscribed_mid: int, subscribed_rev: int = 1, extra_data: str = "") -> bytes:
+    payload = f"{subscribed_mid:04d}{subscribed_rev:03d}{len(extra_data):02d}{extra_data}"
+    return build_ascii_frame(8, payload, revision=1)
+
+
+def _build_trace_subscription(trace_types: list[int]) -> bytes:
+    extra = "0" + ("0" * 19) + ("0" * 10) + "0" + f"{len(trace_types):02d}" + "".join(f"{t:03d}" for t in trace_types)
+    return _build_mid0008(900, 1, extra)
+
+
+def _build_mid1201_subscription(send_object_data: bool = True) -> bytes:
+    extra = "0" + ("0" * 19) + ("0" * 10) + ("1" if send_object_data else "0")
+    return _build_mid0008(1201, 1, extra)
+
+
+async def _read_until_frames(
+    reader: asyncio.StreamReader,
+    buffer: bytearray,
+    predicate: object,
+    timeout: float = 5.0,
+) -> list[OpenProtocolFrame]:
+    collected: list[OpenProtocolFrame] = []
+
+    async def _loop() -> None:
+        while not predicate(collected):
+            chunk = await reader.read(4096)
+            if not chunk:
+                raise EOFError("Conexão encerrada antes de receber os quadros esperados.")
+            buffer.extend(chunk)
+            frames, errors = extract_frames(buffer)
+            if errors:
+                raise AssertionError(f"Erros de enquadramento inesperados: {errors}")
+            collected.extend(frames)
+
+    await asyncio.wait_for(_loop(), timeout=timeout)
+    return collected
+
+
+class ProtocolFramingTests(unittest.TestCase):
+    """Testes unitários de cabeçalho, serialização e enquadramento TCP."""
+
+    def test_header_roundtrip(self) -> None:
+        header = OpenProtocolHeader(
+            length=123,
+            mid=61,
+            revision=2,
+            no_ack_flag="1",
+            station_id=3,
+            spindle_id=4,
+            sequence_number=17,
+            number_of_parts=2,
+            part_number=1,
+        )
+        serialized = header.serialize()
+        self.assertEqual(len(serialized), HEADER_LENGTH)
+        parsed = OpenProtocolHeader.parse(serialized)
+        self.assertEqual(parsed, header)
+
+    def test_extract_frames_handles_fragmented_ascii_and_binary_mid0900(self) -> None:
+        now = datetime(2026, 12, 2, 8, 30, 0)
+        samples = [0, 100, -250, 1024, 2560]  # Inclui bytes 0x00 no binário big-endian
+        frame1 = build_mid0061(revision=1, tightening_id=42, final_torque=25.6, final_angle=115.0, timestamp=now)
+        frame2 = build_mid0900(
+            result_data_identifier=42,
+            timestamp=now,
+            trace_type=2,
+            samples=samples,
+            sample_time_ms=2,
+            coefficient_division=100,
+        )
+        combined = frame1 + frame2
+
+        buffer = bytearray()
+        extracted: list[OpenProtocolFrame] = []
+        for idx in range(0, len(combined), 7):
+            buffer.extend(combined[idx : idx + 7])
+            frames, errors = extract_frames(buffer)
+            self.assertEqual(errors, [])
+            extracted.extend(frames)
+
+        self.assertEqual(len(buffer), 0)
+        self.assertEqual(len(extracted), 2)
+        self.assertEqual(extracted[0].header.mid, 61)
+        self.assertEqual(extracted[1].header.mid, 900)
+        unpacked = struct.unpack(f">{len(samples)}h", extracted[1].binary_payload)
+        self.assertEqual(list(unpacked), samples)
+
+
+class GeneratorTests(unittest.TestCase):
+    """Testes unitários do gerador aleatório de torque, ângulo e curvas."""
+
+    def test_generator_produces_ok_and_nok_results_with_coherent_curves(self) -> None:
+        generator = RandomTighteningGenerator(
+            torque_target=30.0,
+            angle_target=100.0,
+            sample_count=50,
+            nok_probability=0.35,
+            seed=12345,
+        )
+        results = [generator.next_result() for _ in range(30)]
+
+        self.assertTrue(any(r.tightening_status == 1 for r in results))
+        self.assertTrue(any(r.tightening_status == 0 for r in results))
+
+        for res in results:
+            self.assertEqual(len(res.torque_samples), 50)
+            self.assertEqual(len(res.angle_samples), 50)
+            self.assertTrue(all(-32768 <= s <= 32767 for s in res.torque_samples))
+            self.assertTrue(all(-32768 <= s <= 32767 for s in res.angle_samples))
+            self.assertGreater(res.angle_samples[-1], res.angle_samples[0])
+
+
+class CliConfigTests(unittest.TestCase):
+    """Testes de criação de configuração via argumentos CLI e JSON."""
+
+    def test_cli_count_and_ports(self) -> None:
+        parser = build_argument_parser()
+        args = parser.parse_args(["--host", "0.0.0.0", "--port", "4600", "--count", "3", "--require-subscription"])
+        configs = build_configs_from_args(args)
+        self.assertEqual([c.port for c in configs], [4600, 4601, 4602])
+        self.assertTrue(all(c.require_subscription for c in configs))
+
+        args_ports = parser.parse_args(["--ports", "5001, 5005"])
+        configs_ports = build_configs_from_args(args_ports)
+        self.assertEqual([c.port for c in configs_ports], [5001, 5005])
+
+    def test_cli_json_config(self) -> None:
+        payload = {
+            "controllers": [
+                {"name": "Line-A", "port": 4701, "torque_target": 40.0, "angle_target": 150.0},
+                {"name": "Line-B", "port": 4702, "torque_target": 18.5, "angle_target": 75.0},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = Path(tmp_dir) / "controllers.json"
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            parser = build_argument_parser()
+            args = parser.parse_args(["--config", str(config_path)])
+            configs = build_configs_from_args(args)
+
+        self.assertEqual(len(configs), 2)
+        self.assertEqual(configs[0].name, "Line-A")
+        self.assertEqual(configs[1].port, 4702)
+
+
+class SimulatedControllerIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    """Testes de integração TCP com controladoras simuladas."""
+
+    async def test_handshake_fallback_subscriptions_results_traces_and_queries(self) -> None:
+        config = ControllerConfig(
+            name="TestCtrl-1",
+            host="127.0.0.1",
+            port=0,
+            max_revision=5,
+            result_interval_seconds=0.05,
+            result_jitter_seconds=0.0,
+            sample_count=40,
+            require_subscription=True,
+            alarm_probability=1.0,
+            seed=77,
+        )
+        controller = SimulatedController(config)
+        await controller.start()
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", controller.bound_port)
+            buf = bytearray()
+
+            # 1. Solicita Rev 6 (acima de max_revision=5) -> espera MID 0004 erro 97
+            writer.write(_build_mid0001(6))
+            await writer.drain()
+            frames = await _read_until_frames(reader, buf, lambda items: len(items) >= 1)
+            self.assertEqual(frames[0].header.mid, 4)
+            self.assertEqual(frames[0].ascii_payload, "000197")
+
+            # 2. Fallback para Rev 5 -> espera MID 0002 Rev 5
+            writer.write(_build_mid0001(5))
+            await writer.drain()
+            frames = await _read_until_frames(reader, buf, lambda items: len(items) >= 1)
+            self.assertEqual(frames[0].header.mid, 2)
+            self.assertEqual(frames[0].header.revision, 5)
+
+            # 3. Subscrições: resultados (0060), alarmes (0070), curvas ângulo+torque (0900) e operação (1201)
+            writer.write(
+                build_ascii_frame(60, "", revision=1)
+                + build_ascii_frame(70, "", revision=1)
+                + _build_trace_subscription([1, 2])
+                + _build_mid1201_subscription(True)
+            )
+            await writer.drain()
+
+            # Espera 4 ACKs (MID 0005) + pelo menos 1 ciclo completo (0061, 0901, 2x 0900, 1201, 1202, 0071)
+            received = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: (
+                    sum(1 for f in items if f.header.mid == 5) >= 4
+                    and any(f.header.mid == 61 for f in items)
+                    and sum(1 for f in items if f.header.mid == 900) >= 2
+                    and any(f.header.mid == 901 for f in items)
+                    and any(f.header.mid == 1201 for f in items)
+                    and any(f.header.mid == 1202 for f in items)
+                    and any(f.header.mid == 71 for f in items)
+                ),
+            )
+
+            mid61 = next(f for f in received if f.header.mid == 61)
+            # Campo 23 (últimos 10 dígitos do MID 0061 Rev 1) é TighteningId
+            tightening_id = int(mid61.ascii_payload[-10:])
+
+            # Verifica curvas de ângulo (TraceType=01) e torque (TraceType=02)
+            mid900_frames = [f for f in received if f.header.mid == 900]
+            trace_types = {_parse_mid0900_trace_type(f) for f in mid900_frames}
+            self.assertEqual(trace_types, {1, 2})
+            for trace_frame in mid900_frames:
+                self.assertEqual(len(trace_frame.binary_payload), 40 * 2)
+
+            # 4. ACKs + Keep-Alive + Tool Data (MID 0040->0041) + Histórico (MID 0064->0065)
+            writer.write(
+                build_ascii_frame(62, "")
+                + build_ascii_frame(9999, "")
+                + build_ascii_frame(40, "", revision=5)
+                + build_ascii_frame(64, f"{tightening_id:010d}", revision=1)
+            )
+            await writer.drain()
+
+            queried = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: (
+                    any(f.header.mid == 9999 for f in items)
+                    and any(f.header.mid == 41 for f in items)
+                    and any(f.header.mid == 65 for f in items)
+                ),
+            )
+            mid65 = next(f for f in queried if f.header.mid == 65)
+            self.assertTrue(mid65.ascii_payload.startswith(f"01{tightening_id:010d}"))
+
+            writer.write(build_ascii_frame(3, ""))
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await controller.stop()
+
+    async def test_multiple_controllers_auto_stream_torque_and_angle(self) -> None:
+        controllers = [
+            SimulatedController(
+                ControllerConfig(
+                    name=f"AutoCtrl-{idx}",
+                    host="127.0.0.1",
+                    port=0,
+                    cell_id=idx,
+                    result_interval_seconds=0.05,
+                    result_jitter_seconds=0.0,
+                    auto_stream_delay_seconds=0.05,
+                    sample_count=20,
+                    seed=100 + idx,
+                )
+            )
+            for idx in (1, 2)
+        ]
+
+        for ctrl in controllers:
+            await ctrl.start()
+
+        try:
+            async def _client_flow(port: int) -> list[OpenProtocolFrame]:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                buf = bytearray()
+                try:
+                    writer.write(_build_mid0001(1))
+                    await writer.drain()
+                    return await _read_until_frames(
+                        reader,
+                        buf,
+                        lambda items: (
+                            any(f.header.mid == 2 for f in items)
+                            and any(f.header.mid == 61 for f in items)
+                            and sum(1 for f in items if f.header.mid == 900) >= 2
+                        ),
+                    )
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            results = await asyncio.gather(*(_client_flow(ctrl.bound_port) for ctrl in controllers))
+            for frames in results:
+                trace_types = {_parse_mid0900_trace_type(f) for f in frames if f.header.mid == 900}
+                self.assertEqual(trace_types, {1, 2})
+        finally:
+            await asyncio.gather(*(ctrl.stop() for ctrl in controllers))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,243 @@
+"""Gerador de resultados aleatórios de aperto (torque, ângulo, curvas e alarmes)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import math
+import random
+
+
+@dataclass(frozen=True, slots=True)
+class TighteningResult:
+    """Resultado completo de um ciclo de aperto simulado com medições e curvas de torque e ângulo."""
+
+    tightening_id: int
+    timestamp: datetime
+    pset_change_date: datetime
+    cell_id: int
+    channel_id: int
+    controller_name: str
+    vin: str
+    job_id: int
+    parameter_set_id: int
+    batch_size: int
+    batch_counter: int
+    batch_status: int
+    tightening_status: int
+    torque_status: int
+    angle_status: int
+    torque_min_limit: float
+    torque_max_limit: float
+    torque_target: float
+    final_torque: float
+    angle_min_limit: float
+    angle_max_limit: float
+    angle_target: float
+    final_angle: float
+    torque_samples: tuple[int, ...]
+    angle_samples: tuple[int, ...]
+    torque_coefficient_division: int
+    angle_coefficient_division: int
+    sample_time_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class AlarmEvent:
+    """Evento de alarme simulado para emissão via MID 0071."""
+
+    error_code: str
+    alarm_text: str
+    controller_ready: bool
+    tool_ready: bool
+    timestamp: datetime
+
+
+_ALARM_CATALOG: tuple[tuple[str, str], ...] = (
+    ("E102", "Rundown angle exceeded threshold"),
+    ("E204", "Torque transducer offset warning"),
+    ("E311", "Tool temperature high warning"),
+    ("E404", "Tightening NOK consecutive limit"),
+    ("E510", "Batch incomplete timeout"),
+)
+
+
+class RandomTighteningGenerator:
+    """Gera ciclos de aperto aleatórios coerentes com curvas físicas de torque e ângulo."""
+
+    def __init__(
+        self,
+        *,
+        cell_id: int = 1,
+        channel_id: int = 1,
+        controller_name: str = "PythonPF6000",
+        torque_target: float = 25.0,
+        torque_tolerance_ratio: float = 0.15,
+        angle_target: float = 120.0,
+        angle_tolerance_ratio: float = 0.25,
+        batch_size: int = 10,
+        sample_count: int = 100,
+        sample_time_ms: int = 1,
+        nok_probability: float = 0.15,
+        seed: int | None = None,
+    ) -> None:
+        self._cell_id = cell_id
+        self._channel_id = channel_id
+        self._controller_name = controller_name
+        self._torque_target = max(1.0, torque_target)
+        self._torque_tolerance_ratio = max(0.05, torque_tolerance_ratio)
+        self._angle_target = max(10.0, angle_target)
+        self._angle_tolerance_ratio = max(0.05, angle_tolerance_ratio)
+        self._batch_size = max(1, batch_size)
+        self._sample_count = max(10, min(4000, sample_count))
+        self._sample_time_ms = max(1, sample_time_ms)
+        self._nok_probability = max(0.0, min(1.0, nok_probability))
+        self._rng = random.Random(seed)
+        self._tightening_id = self._rng.randint(1000, 9999)
+        self._batch_counter = 0
+        self._pset_change_date = datetime.now()
+        self._vin_prefix = f"CHASSIS{cell_id:02d}{channel_id:02d}"
+
+    def next_result(self) -> TighteningResult:
+        """Gera o próximo resultado aleatório de aperto incluindo curvas de torque e ângulo."""
+        self._tightening_id += 1
+        now = datetime.now()
+
+        pset_id = self._rng.randint(1, 5)
+        job_id = self._rng.randint(1, 3)
+
+        torque_target = round(self._torque_target * self._rng.uniform(0.9, 1.1), 2)
+        torque_min = round(torque_target * (1.0 - self._torque_tolerance_ratio), 2)
+        torque_max = round(torque_target * (1.0 + self._torque_tolerance_ratio), 2)
+
+        angle_target = round(self._angle_target * self._rng.uniform(0.9, 1.1), 1)
+        angle_min = round(angle_target * (1.0 - self._angle_tolerance_ratio), 1)
+        angle_max = round(angle_target * (1.0 + self._angle_tolerance_ratio), 1)
+
+        is_nok = self._rng.random() < self._nok_probability
+        if not is_nok:
+            final_torque = round(self._rng.uniform(torque_min + 0.1, torque_max - 0.1), 2)
+            final_angle = round(self._rng.uniform(angle_min + 1.0, angle_max - 1.0), 1)
+        else:
+            failure_mode = self._rng.choice(("low_torque", "high_torque", "low_angle", "high_angle"))
+            if failure_mode == "low_torque":
+                final_torque = round(torque_min * self._rng.uniform(0.55, 0.92), 2)
+                final_angle = round(self._rng.uniform(angle_min, angle_max), 1)
+            elif failure_mode == "high_torque":
+                final_torque = round(torque_max * self._rng.uniform(1.06, 1.30), 2)
+                final_angle = round(self._rng.uniform(angle_min, angle_max), 1)
+            elif failure_mode == "low_angle":
+                final_torque = round(self._rng.uniform(torque_min, torque_max), 2)
+                final_angle = round(angle_min * self._rng.uniform(0.45, 0.90), 1)
+            else:
+                final_torque = round(self._rng.uniform(torque_min, torque_max), 2)
+                final_angle = round(angle_max * self._rng.uniform(1.06, 1.35), 1)
+
+        torque_status = _evaluate_status(final_torque, torque_min, torque_max)
+        angle_status = _evaluate_status(final_angle, angle_min, angle_max)
+        tightening_status = 1 if (torque_status == 1 and angle_status == 1) else 0
+
+        if tightening_status == 1:
+            self._batch_counter += 1
+            if self._batch_counter > self._batch_size:
+                self._batch_counter = 1
+        batch_status = 1 if (tightening_status == 1 and self._batch_counter == self._batch_size) else (1 if tightening_status == 1 else 0)
+
+        vin = f"{self._vin_prefix}{self._tightening_id:08d}"
+        torque_coeff = 100
+        angle_coeff = 10
+        torque_samples, angle_samples = self._generate_curves(
+            final_torque=final_torque,
+            final_angle=final_angle,
+            torque_coeff=torque_coeff,
+            angle_coeff=angle_coeff,
+        )
+
+        return TighteningResult(
+            tightening_id=self._tightening_id,
+            timestamp=now,
+            pset_change_date=self._pset_change_date,
+            cell_id=self._cell_id,
+            channel_id=self._channel_id,
+            controller_name=self._controller_name,
+            vin=vin,
+            job_id=job_id,
+            parameter_set_id=pset_id,
+            batch_size=self._batch_size,
+            batch_counter=self._batch_counter,
+            batch_status=batch_status,
+            tightening_status=tightening_status,
+            torque_status=torque_status,
+            angle_status=angle_status,
+            torque_min_limit=torque_min,
+            torque_max_limit=torque_max,
+            torque_target=torque_target,
+            final_torque=final_torque,
+            angle_min_limit=angle_min,
+            angle_max_limit=angle_max,
+            angle_target=angle_target,
+            final_angle=final_angle,
+            torque_samples=torque_samples,
+            angle_samples=angle_samples,
+            torque_coefficient_division=torque_coeff,
+            angle_coefficient_division=angle_coeff,
+            sample_time_ms=self._sample_time_ms,
+        )
+
+    def next_alarm(self) -> AlarmEvent:
+        """Gera um evento aleatório de alarme."""
+        code, text = self._rng.choice(_ALARM_CATALOG)
+        return AlarmEvent(
+            error_code=code,
+            alarm_text=text,
+            controller_ready=True,
+            tool_ready=True,
+            timestamp=datetime.now(),
+        )
+
+    def _generate_curves(
+        self,
+        *,
+        final_torque: float,
+        final_angle: float,
+        torque_coeff: int,
+        angle_coeff: int,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        n = self._sample_count
+        seating_idx = int(n * self._rng.uniform(0.50, 0.65))
+        peak_idx = max(seating_idx + 2, n - max(2, n // 20))
+        rundown_torque = final_torque * self._rng.uniform(0.06, 0.14)
+        seating_angle = final_angle * self._rng.uniform(0.45, 0.65)
+
+        torque_samples: list[int] = []
+        angle_samples: list[int] = []
+
+        for idx in range(n):
+            if idx <= seating_idx:
+                progress = idx / max(1, seating_idx)
+                ripple = math.sin(progress * math.pi * 4.0) * rundown_torque * 0.15
+                tq = max(0.0, rundown_torque * (0.2 + 0.8 * progress) + ripple + self._rng.gauss(0.0, 0.04))
+                ang = seating_angle * progress
+            elif idx <= peak_idx:
+                progress = (idx - seating_idx) / max(1, peak_idx - seating_idx)
+                tq = rundown_torque + (final_torque - rundown_torque) * (progress ** 1.45) + self._rng.gauss(0.0, 0.05)
+                ang = seating_angle + (final_angle - seating_angle) * progress
+            else:
+                decay = (idx - peak_idx) / max(1, n - 1 - peak_idx)
+                tq = final_torque * (1.0 - 0.08 * decay)
+                ang = final_angle
+
+            torque_raw = max(-32768, min(32767, round(tq * torque_coeff)))
+            angle_raw = max(-32768, min(32767, round(ang * angle_coeff)))
+            torque_samples.append(torque_raw)
+            angle_samples.append(angle_raw)
+
+        return tuple(torque_samples), tuple(angle_samples)
+
+
+def _evaluate_status(value: float, minimum: float, maximum: float) -> int:
+    if value < minimum:
+        return 0
+    if value > maximum:
+        return 2
+    return 1
