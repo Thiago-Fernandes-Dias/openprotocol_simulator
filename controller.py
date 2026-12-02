@@ -86,6 +86,7 @@ class _SessionState:
     alarms_subscribed: bool = False
     alarms_revision: int = 1
     alarms_no_ack: bool = False
+    trace_plot_params_subscribed: bool = False
     traces_subscribed: bool = False
     trace_revision: int = 1
     trace_no_ack: bool = False
@@ -102,7 +103,12 @@ class _SessionState:
         return self.sequence_number
 
     def has_any_stream_subscription(self) -> bool:
-        return self.results_subscribed or self.traces_subscribed or self.operation_subscribed
+        return (
+            self.results_subscribed
+            or self.traces_subscribed
+            or self.trace_plot_params_subscribed
+            or self.operation_subscribed
+        )
 
 
 class SimulatedController:
@@ -421,11 +427,24 @@ class SimulatedController:
             return
 
         if subscribed_mid == 900:
+            if not self.config.send_traces:
+                if not no_ack:
+                    await send_bytes(build_mid0004(8, 99, station_id=self.config.cell_id, spindle_id=self.config.channel_id))
+                return
+
+            requested_types = _parse_trace_types(extra_data)
             session.explicit_subscription_received = True
-            session.traces_subscribed = True
             session.trace_revision = max(1, subscribed_rev)
             session.trace_no_ack = no_ack
-            session.trace_types = _parse_trace_types(extra_data)
+            if session.traces_subscribed:
+                merged_types = list(session.trace_types)
+                for trace_type in requested_types:
+                    if trace_type not in merged_types:
+                        merged_types.append(trace_type)
+                session.trace_types = merged_types
+            else:
+                session.trace_types = requested_types
+            session.traces_subscribed = True
             if not no_ack:
                 await send_bytes(build_mid0005(900, station_id=self.config.cell_id, spindle_id=self.config.channel_id))
             stream_ready_event.set()
@@ -435,6 +454,21 @@ class SimulatedController:
                 session.trace_types,
                 peer,
             )
+            return
+
+        if subscribed_mid == 901:
+            if not self.config.send_traces:
+                if not no_ack:
+                    await send_bytes(build_mid0004(8, 99, station_id=self.config.cell_id, spindle_id=self.config.channel_id))
+                return
+
+            session.explicit_subscription_received = True
+            session.trace_plot_params_subscribed = True
+            session.trace_no_ack = no_ack
+            if not no_ack:
+                await send_bytes(build_mid0005(901, station_id=self.config.cell_id, spindle_id=self.config.channel_id))
+            stream_ready_event.set()
+            self._logger.info("[%s] Subscrição MID 0901 ativa para %s.", self.config.name, peer)
             return
 
         if subscribed_mid == 1201:
@@ -465,13 +499,26 @@ class SimulatedController:
             return
         try:
             unsubscribed_mid = int(payload[0:4])
+            if len(payload) >= 9:
+                extra_len = int(payload[7:9])
+                extra_data = payload[9 : 9 + extra_len]
+            else:
+                extra_data = ""
         except ValueError:
             if not no_ack:
                 await send_bytes(build_mid0004(9, 1, station_id=self.config.cell_id, spindle_id=self.config.channel_id))
             return
 
         if unsubscribed_mid == 900:
-            session.traces_subscribed = False
+            to_remove = _parse_unsubscribe_trace_types(extra_data)
+            if to_remove is None:
+                session.trace_types = []
+                session.traces_subscribed = False
+            else:
+                session.trace_types = [t for t in session.trace_types if t not in to_remove]
+                session.traces_subscribed = bool(session.trace_types)
+        elif unsubscribed_mid == 901:
+            session.trace_plot_params_subscribed = False
         elif unsubscribed_mid == 1201:
             session.operation_subscribed = False
 
@@ -575,7 +622,7 @@ class SimulatedController:
                 )
                 await send_bytes(mid61)
 
-            if session.traces_subscribed and self.config.send_traces:
+            if (session.traces_subscribed or session.trace_plot_params_subscribed) and self.config.send_traces:
                 mid901 = build_mid0901(
                     result_data_identifier=result.tightening_id,
                     timestamp=result.timestamp,
@@ -681,24 +728,56 @@ class SimulatedController:
 
 
 def _parse_trace_types(extra_data: str) -> list[int]:
-    """Extrai códigos de TraceType do payload extra do MID 0008 (MID 0900)."""
-    # Layout esperado: 1 char (0/1) + 19 chars timestamp + 10 chars tighteningId + 1 char + 2 digits count + N*3 digits
-    if len(extra_data) < 33:
+    """Extrai códigos de TraceType (1..6) do payload extra do MID 0008 (MID 0900)."""
+    # Layout (Tabela 158 do Open Protocol 2.8.0): 1 char de alternativa + 19 chars de time stamp
+    # + 10 chars de índice + 2 dígitos de contagem + N*3 dígitos com os TraceTypes.
+    if len(extra_data) < 32:
         return [1, 2]
     try:
-        count = int(extra_data[31:33])
+        count = int(extra_data[30:32])
     except ValueError:
         return [1, 2]
+    if count <= 0:
+        return [1, 2]
     trace_types: list[int] = []
-    offset = 33
+    offset = 32
     for _ in range(count):
         if offset + 3 > len(extra_data):
             break
         try:
             trace_type = int(extra_data[offset : offset + 3])
-            if trace_type in (1, 2) and trace_type not in trace_types:
+            if trace_type == 999:
+                return [1, 2]
+            if 1 <= trace_type <= 6 and trace_type not in trace_types:
                 trace_types.append(trace_type)
         except ValueError:
             pass
         offset += 3
     return trace_types or [1, 2]
+
+
+def _parse_unsubscribe_trace_types(extra_data: str) -> list[int] | None:
+    """Extrai códigos de TraceType do payload extra do MID 0009 (MID 0900); None indica cancelamento total."""
+    if len(extra_data) < 2:
+        return None
+    try:
+        count = int(extra_data[0:2])
+    except ValueError:
+        return None
+    if count <= 0:
+        return None
+    trace_types: list[int] = []
+    offset = 2
+    for _ in range(count):
+        if offset + 3 > len(extra_data):
+            break
+        try:
+            trace_type = int(extra_data[offset : offset + 3])
+            if trace_type == 999:
+                return None
+            if 1 <= trace_type <= 6 and trace_type not in trace_types:
+                trace_types.append(trace_type)
+        except ValueError:
+            pass
+        offset += 3
+    return trace_types or None

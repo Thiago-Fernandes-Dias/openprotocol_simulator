@@ -57,8 +57,18 @@ def _build_mid0008(subscribed_mid: int, subscribed_rev: int = 1, extra_data: str
 
 
 def _build_trace_subscription(trace_types: list[int]) -> bytes:
-    extra = "0" + ("0" * 19) + ("0" * 10) + "0" + f"{len(trace_types):02d}" + "".join(f"{t:03d}" for t in trace_types)
+    extra = "0" + (" " * 29) + f"{len(trace_types):02d}" + "".join(f"{t:03d}" for t in trace_types)
     return _build_mid0008(900, 1, extra)
+
+
+def _build_mid0009(unsubscribed_mid: int, extra_rev: int = 1, extra_data: str = "") -> bytes:
+    payload = f"{unsubscribed_mid:04d}{extra_rev:03d}{len(extra_data):02d}{extra_data}"
+    return build_ascii_frame(9, payload, revision=1)
+
+
+def _build_trace_unsubscription(trace_types: list[int]) -> bytes:
+    extra = "01999" if not trace_types else f"{len(trace_types):02d}" + "".join(f"{t:03d}" for t in trace_types)
+    return _build_mid0009(900, 1, extra)
 
 
 def _build_mid1201_subscription(send_object_data: bool = True) -> bytes:
@@ -375,6 +385,140 @@ class SimulatedControllerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(trace_types, {1, 2})
         finally:
             await asyncio.gather(*(ctrl.stop() for ctrl in controllers))
+
+    async def test_trace_subscriptions_incremental_selective_unsubscribe_and_mid0901(self) -> None:
+        config = ControllerConfig(
+            name="TraceSubCtrl",
+            host="127.0.0.1",
+            port=0,
+            result_interval_seconds=0.05,
+            result_jitter_seconds=0.0,
+            sample_count=30,
+            require_subscription=True,
+            alarm_probability=0.0,
+            seed=55,
+        )
+        controller = SimulatedController(config)
+        await controller.start()
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", controller.bound_port)
+            buf = bytearray()
+
+            writer.write(_build_mid0001(6))
+            await writer.drain()
+            await _read_until_frames(reader, buf, lambda items: any(f.header.mid == 2 for f in items))
+
+            # Subscreve tipos 3 e 4, e depois incrementa com 5 e 6
+            writer.write(_build_trace_subscription([3, 4]) + _build_trace_subscription([5, 6]))
+            await writer.drain()
+
+            received = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: (
+                    sum(1 for f in items if f.header.mid == 5) >= 2
+                    and {_parse_mid0900_trace_type(f) for f in items if f.header.mid == 900}.issuperset({3, 4, 5, 6})
+                ),
+            )
+            for trace_frame in (f for f in received if f.header.mid == 900):
+                self.assertEqual(len(trace_frame.binary_payload), 30 * 2)
+
+            # Subscreve também tipos 1 e 2 e depois remove seletivamente [1, 3, 4, 5, 6] mantendo apenas 2
+            writer.write(_build_trace_subscription([1, 2]))
+            await writer.drain()
+            await _read_until_frames(
+                reader,
+                buf,
+                lambda items: {_parse_mid0900_trace_type(f) for f in items if f.header.mid == 900}.issuperset({1, 2}),
+            )
+
+            writer.write(_build_trace_unsubscription([1, 3, 4, 5, 6]))
+            await writer.drain()
+            await _read_until_frames(reader, buf, lambda items: any(f.header.mid == 5 for f in items))
+
+            # Drena frames anteriores e confirma que apenas TraceType=2 continua chegando
+            await asyncio.sleep(0.15)
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(reader.read(4096), timeout=0.02)
+                except asyncio.TimeoutError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            extract_frames(buf)
+
+            post_selective = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: sum(1 for f in items if f.header.mid == 900) >= 2,
+            )
+            self.assertEqual({_parse_mid0900_trace_type(f) for f in post_selective if f.header.mid == 900}, {2})
+
+            # Assina MID 0901 explicitamente e cancela todas as curvas via curinga 999
+            writer.write(_build_mid0008(901, 1) + _build_trace_unsubscription([]))
+            await writer.drain()
+            await _read_until_frames(
+                reader,
+                buf,
+                lambda items: sum(1 for f in items if f.header.mid == 5) >= 2,
+            )
+
+            # Garante que MID 0901 continua ativo após cancelar MID 0900
+            after_wildcard = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: sum(1 for f in items if f.header.mid == 901) >= 2,
+            )
+            self.assertTrue(any(f.header.mid == 901 for f in after_wildcard))
+
+            # Cancela MID 0901
+            writer.write(_build_mid0009(901))
+            await writer.drain()
+            await _read_until_frames(reader, buf, lambda items: any(f.header.mid == 5 for f in items))
+
+            writer.write(build_ascii_frame(3, ""))
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await controller.stop()
+
+    async def test_trace_subscription_rejected_when_send_traces_disabled(self) -> None:
+        config = ControllerConfig(
+            name="NoTraceCtrl",
+            host="127.0.0.1",
+            port=0,
+            require_subscription=True,
+            send_traces=False,
+        )
+        controller = SimulatedController(config)
+        await controller.start()
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", controller.bound_port)
+            buf = bytearray()
+
+            writer.write(_build_mid0001(6))
+            await writer.drain()
+            await _read_until_frames(reader, buf, lambda items: any(f.header.mid == 2 for f in items))
+
+            writer.write(_build_trace_subscription([1, 2]) + _build_mid0008(901, 1))
+            await writer.drain()
+            errors = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: sum(1 for f in items if f.header.mid == 4) >= 2,
+            )
+            self.assertEqual([f.ascii_payload for f in errors if f.header.mid == 4], ["000899", "000899"])
+
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await controller.stop()
+
+
 
 
 if __name__ == "__main__":
