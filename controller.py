@@ -110,7 +110,7 @@ class SimulatedController:
 
     def __init__(self, config: ControllerConfig, *, logger: logging.Logger | None = None) -> None:
         self.config = config
-        self._logger = logger or logging.getLogger(f"simulator.{config.name}")
+        self._logger = logger or logging.getLogger(f"openprotocol_simulator.{config.name}")
         self._generator = RandomTighteningGenerator(
             cell_id=config.cell_id,
             channel_id=config.channel_id,

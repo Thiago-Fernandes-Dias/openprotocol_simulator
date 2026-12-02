@@ -10,13 +10,16 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from openprotocol_simulator.controller import ControllerConfig, SimulatedController
+if __package__:
+    from .controller import ControllerConfig, SimulatedController
+else:
+    from controller import ControllerConfig, SimulatedController
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
     """Cria o parser de argumentos da linha de comando."""
     parser = argparse.ArgumentParser(
-        prog="python -m simulator",
+        prog="python -m openprotocol_simulator",
         description=(
             "Simulador de controladoras Open Protocol 2.8.0. "
             "Recebe conexões TCP, executa handshake/subscrições e envia resultados aleatórios de torque e ângulo."
@@ -178,7 +181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         asyncio.run(run_controllers(configs))
     except KeyboardInterrupt:
-        logging.getLogger("simulator").info("Simulador encerrado pelo usuário.")
+        logging.getLogger("openprotocol_simulator").info("Simulador encerrado pelo usuário.")
     return 0
 
 
