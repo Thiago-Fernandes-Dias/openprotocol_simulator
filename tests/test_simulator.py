@@ -518,7 +518,37 @@ class SimulatedControllerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await controller.stop()
 
+    async def test_enable_and_disable_tool_commands_are_acknowledged(self) -> None:
+        config = ControllerConfig(
+            name="ToolCtrl",
+            host="127.0.0.1",
+            port=0,
+            require_subscription=True,
+        )
+        controller = SimulatedController(config)
+        await controller.start()
 
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", controller.bound_port)
+            buf = bytearray()
+
+            writer.write(_build_mid0001(6))
+            await writer.drain()
+            await _read_until_frames(reader, buf, lambda items: any(f.header.mid == 2 for f in items))
+
+            writer.write(build_ascii_frame(43, "") + build_ascii_frame(42, ""))
+            await writer.drain()
+            acknowledged = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: sum(1 for f in items if f.header.mid == 5) >= 2,
+            )
+            self.assertEqual([f.ascii_payload for f in acknowledged if f.header.mid == 5], ["0043", "0042"])
+
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await controller.stop()
 
 
 if __name__ == "__main__":

@@ -95,6 +95,7 @@ class _SessionState:
     operation_revision: int = 1
     operation_no_ack: bool = False
     operation_send_objects: bool = True
+    tool_enabled: bool = True
     sequence_number: int = 0
     explicit_subscription_received: bool = False
 
@@ -339,6 +340,19 @@ class SimulatedController:
                 spindle_id=self.config.channel_id,
             )
             await send_bytes(reply)
+            return False, False
+
+        if mid in (42, 43):
+            session.tool_enabled = mid == 43
+            if not no_ack:
+                await send_bytes(build_mid0005(mid, station_id=self.config.cell_id, spindle_id=self.config.channel_id))
+            self._logger.info(
+                "[%s] Ferramenta %s via MID %04d para %s.",
+                self.config.name,
+                "habilitada" if session.tool_enabled else "desabilitada",
+                mid,
+                peer,
+            )
             return False, False
 
         if mid == 60:
