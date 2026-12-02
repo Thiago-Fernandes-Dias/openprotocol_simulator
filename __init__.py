@@ -1,8 +1,13 @@
 """Simulador de controladoras Open Protocol 2.8.0 em Python."""
 
-from openprotocol_simulator.controller import ControllerConfig, SimulatedController
-from openprotocol_simulator.generator import RandomTighteningGenerator, TighteningResult
-from openprotocol_simulator.protocol import OpenProtocolFrame, OpenProtocolHeader
+from .controller import ControllerConfig, SimulatedController
+from .generator import (
+    RandomTighteningGenerator,
+    TighteningResult,
+    TraceCurveData,
+    generate_trace_curve,
+)
+from .protocol import OpenProtocolFrame, OpenProtocolHeader
 
 __all__ = [
     "ControllerConfig",
@@ -11,4 +16,6 @@ __all__ = [
     "RandomTighteningGenerator",
     "SimulatedController",
     "TighteningResult",
+    "TraceCurveData",
+    "generate_trace_curve",
 ]

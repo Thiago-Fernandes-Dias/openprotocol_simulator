@@ -7,21 +7,39 @@ from datetime import datetime
 import json
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 
-from openprotocol_simulator.controller import ControllerConfig, SimulatedController
-from openprotocol_simulator.generator import RandomTighteningGenerator
-from openprotocol_simulator.main import build_argument_parser, build_configs_from_args
-from openprotocol_simulator.protocol import (
-    HEADER_LENGTH,
-    OpenProtocolFrame,
-    OpenProtocolHeader,
-    build_ascii_frame,
-    build_mid0061,
-    build_mid0900,
-    extract_frames,
-)
+_PACKAGE_DIR = Path(__file__).resolve().parents[1]
+try:
+    from openprotocol_simulator.controller import ControllerConfig, SimulatedController
+    from openprotocol_simulator.generator import RandomTighteningGenerator, generate_trace_curve
+    from openprotocol_simulator.main import build_argument_parser, build_configs_from_args
+    from openprotocol_simulator.protocol import (
+        HEADER_LENGTH,
+        OpenProtocolFrame,
+        OpenProtocolHeader,
+        build_ascii_frame,
+        build_mid0061,
+        build_mid0900,
+        extract_frames,
+    )
+except ModuleNotFoundError:
+    if str(_PACKAGE_DIR) not in sys.path:
+        sys.path.insert(0, str(_PACKAGE_DIR))
+    from controller import ControllerConfig, SimulatedController
+    from generator import RandomTighteningGenerator, generate_trace_curve
+    from main import build_argument_parser, build_configs_from_args
+    from protocol import (
+        HEADER_LENGTH,
+        OpenProtocolFrame,
+        OpenProtocolHeader,
+        build_ascii_frame,
+        build_mid0061,
+        build_mid0900,
+        extract_frames,
+    )
 
 
 def _build_mid0001(revision: int = 6) -> bytes:
@@ -143,6 +161,38 @@ class GeneratorTests(unittest.TestCase):
             self.assertTrue(all(-32768 <= s <= 32767 for s in res.torque_samples))
             self.assertTrue(all(-32768 <= s <= 32767 for s in res.angle_samples))
             self.assertGreater(res.angle_samples[-1], res.angle_samples[0])
+
+    def test_generate_trace_curve_supports_all_open_protocol_trace_types(self) -> None:
+        generator = RandomTighteningGenerator(
+            torque_target=28.0,
+            angle_target=110.0,
+            sample_count=60,
+            seed=99,
+        )
+        result = generator.next_result()
+        expected_meta = {
+            1: (3, result.angle_coefficient_division),
+            2: (1, result.torque_coefficient_division),
+            3: (100, 100),
+            4: (1, 100),
+            5: (30, 100),
+            6: (20, 100),
+        }
+
+        for trace_type, (expected_unit, expected_coeff) in expected_meta.items():
+            curve = generate_trace_curve(result, trace_type)
+            self.assertEqual(curve.trace_type, trace_type)
+            self.assertEqual(curve.unit_id, expected_unit)
+            self.assertEqual(curve.coefficient_division, expected_coeff)
+            self.assertEqual(len(curve.samples), 60)
+            self.assertTrue(all(-32768 <= sample <= 32767 for sample in curve.samples))
+
+        # Curso (TraceType=5) deve ser monotônico não decrescente
+        stroke_curve = generate_trace_curve(result, 5)
+        self.assertEqual(list(stroke_curve.samples), sorted(stroke_curve.samples))
+
+        with self.assertRaises(ValueError):
+            generate_trace_curve(result, 99)
 
 
 class CliConfigTests(unittest.TestCase):

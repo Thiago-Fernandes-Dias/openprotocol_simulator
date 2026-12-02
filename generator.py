@@ -43,6 +43,16 @@ class TighteningResult:
 
 
 @dataclass(frozen=True, slots=True)
+class TraceCurveData:
+    """Curva de traço sintética pronta para serialização no MID 0900."""
+
+    trace_type: int
+    unit_id: int
+    coefficient_division: int
+    samples: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AlarmEvent:
     """Evento de alarme simulado para emissão via MID 0071."""
 
@@ -233,6 +243,95 @@ class RandomTighteningGenerator:
             angle_samples.append(angle_raw)
 
         return tuple(torque_samples), tuple(angle_samples)
+
+
+def generate_trace_curve(result: TighteningResult, trace_type: int) -> TraceCurveData:
+    """Gera amostras sintéticas coerentes para qualquer TraceType Open Protocol (1 a 6)."""
+    if trace_type == 1:
+        return TraceCurveData(
+            trace_type=1,
+            unit_id=3,
+            coefficient_division=result.angle_coefficient_division,
+            samples=result.angle_samples,
+        )
+
+    if trace_type == 2:
+        return TraceCurveData(
+            trace_type=2,
+            unit_id=1,
+            coefficient_division=result.torque_coefficient_division,
+            samples=result.torque_samples,
+        )
+
+    torque_coeff = max(1, result.torque_coefficient_division)
+    angle_coeff = max(1, result.angle_coefficient_division)
+
+    if trace_type == 3:
+        sample_count = len(result.torque_samples)
+        decay_scale = max(1.0, sample_count * 0.12)
+        samples = tuple(
+            _clamp_int16(
+                (1.8 * math.exp(-index / decay_scale) + 0.35 * max(0.0, tq_raw / torque_coeff) + 0.4) * 100
+            )
+            for index, tq_raw in enumerate(result.torque_samples)
+        )
+        return TraceCurveData(
+            trace_type=3,
+            unit_id=100,
+            coefficient_division=100,
+            samples=samples,
+        )
+
+    if trace_type == 4:
+        gradient_samples: list[int] = []
+        for index in range(len(result.torque_samples)):
+            if index == 0:
+                gradient_samples.append(0)
+                continue
+            delta_torque = (result.torque_samples[index] - result.torque_samples[index - 1]) / torque_coeff
+            delta_angle = (result.angle_samples[index] - result.angle_samples[index - 1]) / angle_coeff
+            gradient = 0.0 if abs(delta_angle) < 1e-3 else (delta_torque / delta_angle)
+            gradient_samples.append(_clamp_int16(gradient * 100))
+        return TraceCurveData(
+            trace_type=4,
+            unit_id=1,
+            coefficient_division=100,
+            samples=tuple(gradient_samples),
+        )
+
+    if trace_type == 5:
+        stroke_samples: list[int] = []
+        last_stroke = 0
+        for ang_raw in result.angle_samples:
+            ang_deg = max(0.0, ang_raw / angle_coeff)
+            raw_stroke = _clamp_int16(((ang_deg / 360.0) * 1.5) * 100)
+            last_stroke = max(last_stroke, raw_stroke)
+            stroke_samples.append(last_stroke)
+        return TraceCurveData(
+            trace_type=5,
+            unit_id=30,
+            coefficient_division=100,
+            samples=tuple(stroke_samples),
+        )
+
+    if trace_type == 6:
+        seating_threshold = max(0.5, result.final_torque * 0.15)
+        samples = tuple(
+            _clamp_int16(max(0.0, max(0.0, tq_raw / torque_coeff) - seating_threshold) * 0.45 * 100)
+            for tq_raw in result.torque_samples
+        )
+        return TraceCurveData(
+            trace_type=6,
+            unit_id=20,
+            coefficient_division=100,
+            samples=samples,
+        )
+
+    raise ValueError(f"TraceType não suportado: {trace_type}. Esperado valor entre 1 e 6.")
+
+
+def _clamp_int16(value: float | int) -> int:
+    return max(-32768, min(32767, round(value)))
 
 
 def _evaluate_status(value: float, minimum: float, maximum: float) -> int:

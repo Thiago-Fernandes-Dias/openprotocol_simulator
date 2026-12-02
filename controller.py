@@ -8,23 +8,42 @@ from dataclasses import dataclass, field
 import logging
 import random
 
-from openprotocol_simulator.generator import RandomTighteningGenerator, TighteningResult
-from openprotocol_simulator.protocol import (
-    OpenProtocolFrame,
-    build_mid0002,
-    build_mid0004,
-    build_mid0005,
-    build_mid0041,
-    build_mid0061,
-    build_mid0065,
-    build_mid0071,
-    build_mid0900,
-    build_mid0901,
-    build_mid1201,
-    build_mid1202,
-    build_mid9999,
-    extract_frames,
-)
+if __package__:
+    from .generator import RandomTighteningGenerator, TighteningResult, generate_trace_curve
+    from .protocol import (
+        OpenProtocolFrame,
+        build_mid0002,
+        build_mid0004,
+        build_mid0005,
+        build_mid0041,
+        build_mid0061,
+        build_mid0065,
+        build_mid0071,
+        build_mid0900,
+        build_mid0901,
+        build_mid1201,
+        build_mid1202,
+        build_mid9999,
+        extract_frames,
+    )
+else:
+    from generator import RandomTighteningGenerator, TighteningResult, generate_trace_curve
+    from protocol import (
+        OpenProtocolFrame,
+        build_mid0002,
+        build_mid0004,
+        build_mid0005,
+        build_mid0041,
+        build_mid0061,
+        build_mid0065,
+        build_mid0071,
+        build_mid0900,
+        build_mid0901,
+        build_mid1201,
+        build_mid1202,
+        build_mid9999,
+        extract_frames,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,37 +589,23 @@ class SimulatedController:
                 )
                 await send_bytes(mid901)
 
+            if session.traces_subscribed and self.config.send_traces:
                 for trace_type in session.trace_types:
-                    if trace_type == 1:
-                        mid900_angle = build_mid0900(
-                            result_data_identifier=result.tightening_id,
-                            timestamp=result.timestamp,
-                            trace_type=1,
-                            samples=result.angle_samples,
-                            sample_time_ms=result.sample_time_ms,
-                            coefficient_division=result.angle_coefficient_division,
-                            unit_id=3,
-                            revision=session.trace_revision,
-                            station_id=result.cell_id,
-                            spindle_id=result.channel_id,
-                            no_ack=session.trace_no_ack,
-                        )
-                        await send_bytes(mid900_angle)
-                    elif trace_type == 2:
-                        mid900_torque = build_mid0900(
-                            result_data_identifier=result.tightening_id,
-                            timestamp=result.timestamp,
-                            trace_type=2,
-                            samples=result.torque_samples,
-                            sample_time_ms=result.sample_time_ms,
-                            coefficient_division=result.torque_coefficient_division,
-                            unit_id=1,
-                            revision=session.trace_revision,
-                            station_id=result.cell_id,
-                            spindle_id=result.channel_id,
-                            no_ack=session.trace_no_ack,
-                        )
-                        await send_bytes(mid900_torque)
+                    curve = generate_trace_curve(result, trace_type)
+                    mid900 = build_mid0900(
+                        result_data_identifier=result.tightening_id,
+                        timestamp=result.timestamp,
+                        trace_type=curve.trace_type,
+                        samples=curve.samples,
+                        sample_time_ms=result.sample_time_ms,
+                        coefficient_division=curve.coefficient_division,
+                        unit_id=curve.unit_id,
+                        revision=session.trace_revision,
+                        station_id=result.cell_id,
+                        spindle_id=result.channel_id,
+                        no_ack=session.trace_no_ack,
+                    )
+                    await send_bytes(mid900)
 
             if session.operation_subscribed:
                 total_msgs = 2 if session.operation_send_objects else 1
