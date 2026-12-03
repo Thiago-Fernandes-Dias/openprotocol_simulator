@@ -50,7 +50,7 @@ Cada ciclo de aperto gera curvas sintéticas coerentes e limitadas à faixa `int
 
 ### Subscrição (`MID 0008`) e Cancelamento (`MID 0009`)
 
-O simulador aceita `MID 0043` (Enable Tool) e `MID 0042` (Disable Tool) antes das subscrições, mantendo o estado da ferramenta na sessão e respondendo `MID 0005`.
+O simulador aceita `MID 0043` (Enable Tool) e `MID 0042` (Disable Tool) após as subscrições, mantendo o estado da ferramenta na sessão e respondendo `MID 0005`.
 
 - **Subscrição de curvas (`MID 0008` para `0900`)**:
   - Aceita o bloco `extra_data` normativo (Tabela 158): `1` byte de alternativa de envio (`0` = somente novos dados), `19` bytes de *time stamp* e `10` bytes de índice preenchidos com espaços quando não utilizados (29 bytes), `2` bytes com a contagem `NN` e `N × 3` dígitos para cada `TraceType` entre `001` e `006`.
