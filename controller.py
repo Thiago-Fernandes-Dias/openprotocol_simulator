@@ -96,6 +96,7 @@ class _SessionState:
     operation_no_ack: bool = False
     operation_send_objects: bool = True
     tool_enabled: bool = True
+    controller_time: str | None = None
     sequence_number: int = 0
     explicit_subscription_received: bool = False
 
@@ -344,6 +345,10 @@ class SimulatedController:
 
         if mid in (42, 43):
             session.tool_enabled = mid == 43
+            if session.tool_enabled:
+                stream_ready_event.set()
+            else:
+                stream_ready_event.clear()
             if not no_ack:
                 await send_bytes(build_mid0005(mid, station_id=self.config.cell_id, spindle_id=self.config.channel_id))
             self._logger.info(
@@ -410,6 +415,19 @@ class SimulatedController:
 
         if mid == 9999:
             await send_bytes(build_mid9999(station_id=self.config.cell_id, spindle_id=self.config.channel_id))
+            return False, False
+
+        if mid == 82:
+            # MID 0082 (Set Time): payload no formato yyyy-MM-dd:HH:mm:ss.
+            session.controller_time = frame.ascii_payload.strip() or None
+            if not no_ack:
+                await send_bytes(build_mid0005(82, station_id=self.config.cell_id, spindle_id=self.config.channel_id))
+            self._logger.info(
+                "[%s] Relógio ajustado via MID 0082 (%s) para %s.",
+                self.config.name,
+                session.controller_time or "sem payload",
+                peer,
+            )
             return False, False
 
         if not no_ack:
@@ -596,6 +614,10 @@ class SimulatedController:
             await stream_ready_event.wait()
             if stop_event.is_set():
                 break
+
+            if not session.tool_enabled:
+                stream_ready_event.clear()
+                continue
 
             if not session.has_any_stream_subscription():
                 stream_ready_event.clear()

@@ -29,6 +29,7 @@ Simulador assíncrono em Python puro (**Python 3.12+**, apenas biblioteca padrã
 | `0060` / `0061` / `0062` / `0063` | Bidirecional | Subscrição, resultado de aperto, ACK e cancelamento (`MID 0061` rev. 1, 2–7 e 999). |
 | `0064` / `0065` | Cliente ↔ Controladora | Consulta de aperto histórico mantido em memória. |
 | `0070` / `0071` / `0072` / `0073` | Bidirecional | Subscrição, alarme aleatório, ACK e cancelamento. |
+| `0082` | Cliente → Controladora | Ajuste de relógio (Set Time, `yyyy-MM-dd:HH:mm:ss`), confirmado com `MID 0005`. |
 | `0900` / `0901` | Controladora → Cliente | Curvas de traço binárias (`int16` Big-Endian) e parâmetros de plotagem. |
 | `1201` / `1202` / `1203` | Bidirecional | Resultado genérico de operação (`PID 2001` torque, `PID 2011` ângulo) e ACK. |
 | `9999` | Bidirecional | Keep-Alive de sessão TCP. |
@@ -50,7 +51,7 @@ Cada ciclo de aperto gera curvas sintéticas coerentes e limitadas à faixa `int
 
 ### Subscrição (`MID 0008`) e Cancelamento (`MID 0009`)
 
-O simulador aceita `MID 0043` (Enable Tool) e `MID 0042` (Disable Tool) após as subscrições, mantendo o estado da ferramenta na sessão e respondendo `MID 0005`.
+O simulador aceita `MID 0043` (Enable Tool) e `MID 0042` (Disable Tool) após o handshake, respondendo `MID 0005`. O estado da ferramenta é aplicado ao streaming: com a ferramenta **desabilitada** (`MID 0042`), o envio de resultados e curvas é pausado; `MID 0043` retoma o envio (a ferramenta começa habilitada por padrão).
 
 - **Subscrição de curvas (`MID 0008` para `0900`)**:
   - Aceita o bloco `extra_data` normativo (Tabela 158): `1` byte de alternativa de envio (`0` = somente novos dados), `19` bytes de *time stamp* e `10` bytes de índice preenchidos com espaços quando não utilizados (29 bytes), `2` bytes com a contagem `NN` e `N × 3` dígitos para cada `TraceType` entre `001` e `006`.

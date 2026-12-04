@@ -99,6 +99,27 @@ async def _read_until_frames(
     return collected
 
 
+async def _drain_available_frames(
+    reader: asyncio.StreamReader,
+    buffer: bytearray,
+) -> list[OpenProtocolFrame]:
+    """Consome imediatamente os quadros já disponíveis, sem aguardar novos."""
+    frames: list[OpenProtocolFrame] = []
+    while True:
+        try:
+            chunk = await asyncio.wait_for(reader.read(4096), timeout=0.01)
+        except asyncio.TimeoutError:
+            break
+        if not chunk:
+            break
+        buffer.extend(chunk)
+        parsed, errors = extract_frames(buffer)
+        if errors:
+            raise AssertionError(f"Erros de enquadramento inesperados: {errors}")
+        frames.extend(parsed)
+    return frames
+
+
 class ProtocolFramingTests(unittest.TestCase):
     """Testes unitários de cabeçalho, serialização e enquadramento TCP."""
 
@@ -544,6 +565,97 @@ class SimulatedControllerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 lambda items: sum(1 for f in items if f.header.mid == 5) >= 2,
             )
             self.assertEqual([f.ascii_payload for f in acknowledged if f.header.mid == 5], ["0043", "0042"])
+
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await controller.stop()
+
+    async def test_disabled_tool_pauses_streaming_and_enable_resumes(self) -> None:
+        config = ControllerConfig(
+            name="ToolGateCtrl",
+            host="127.0.0.1",
+            port=0,
+            result_interval_seconds=0.05,
+            result_jitter_seconds=0.0,
+            require_subscription=True,
+            alarm_probability=0.0,
+            sample_count=10,
+            send_traces=False,
+            seed=7,
+        )
+        controller = SimulatedController(config)
+        await controller.start()
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", controller.bound_port)
+            buf = bytearray()
+
+            writer.write(_build_mid0001(6))
+            await writer.drain()
+            await _read_until_frames(reader, buf, lambda items: any(f.header.mid == 2 for f in items))
+
+            # Assina resultados: o streaming inicia com a ferramenta habilitada por padrão.
+            writer.write(build_ascii_frame(60, ""))
+            await writer.drain()
+            await _read_until_frames(reader, buf, lambda items: any(f.header.mid == 61 for f in items))
+
+            # MID 42 desabilita a ferramenta; os resultados devem parar.
+            writer.write(build_ascii_frame(42, ""))
+            await writer.drain()
+            await _read_until_frames(
+                reader,
+                buf,
+                lambda items: any(f.header.mid == 5 and f.ascii_payload == "0042" for f in items),
+            )
+
+            await asyncio.sleep(0.2)
+            paused = await _drain_available_frames(reader, buf)
+            self.assertFalse(any(f.header.mid == 61 for f in paused))
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.read(4096), timeout=0.25)
+
+            # MID 43 reabilita a ferramenta; o streaming deve retomar.
+            writer.write(build_ascii_frame(43, ""))
+            await writer.drain()
+            resumed = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: any(f.header.mid == 61 for f in items),
+            )
+            self.assertTrue(any(f.header.mid == 61 for f in resumed))
+
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await controller.stop()
+
+    async def test_set_time_command_is_acknowledged(self) -> None:
+        config = ControllerConfig(
+            name="SetTimeCtrl",
+            host="127.0.0.1",
+            port=0,
+            require_subscription=True,
+        )
+        controller = SimulatedController(config)
+        await controller.start()
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", controller.bound_port)
+            buf = bytearray()
+
+            writer.write(_build_mid0001(6))
+            await writer.drain()
+            await _read_until_frames(reader, buf, lambda items: any(f.header.mid == 2 for f in items))
+
+            writer.write(build_ascii_frame(82, "2026-12-04:12:00:00", revision=1))
+            await writer.drain()
+            acknowledged = await _read_until_frames(
+                reader,
+                buf,
+                lambda items: any(f.header.mid == 5 and f.ascii_payload == "0082" for f in items),
+            )
+            self.assertTrue(any(f.header.mid == 5 and f.ascii_payload == "0082" for f in acknowledged))
 
             writer.close()
             await writer.wait_closed()
