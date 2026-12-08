@@ -4,16 +4,35 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
 from pathlib import Path
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 if __package__:
-    from .controller import ControllerConfig, SimulatedController
+    from .config import (
+        ControllerConfig,
+        SpindleConfig,
+        StationConfig,
+        StationMode,
+        apply_cli_overrides,
+        load_configs_from_file,
+        load_configs_from_json,
+        validate_controller_configs,
+    )
+    from .controller import SimulatedController
 else:
-    from controller import ControllerConfig, SimulatedController
+    from config import (
+        ControllerConfig,
+        SpindleConfig,
+        StationConfig,
+        StationMode,
+        apply_cli_overrides,
+        load_configs_from_file,
+        load_configs_from_json,
+        validate_controller_configs,
+    )
+    from controller import SimulatedController
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -25,9 +44,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "Recebe conexões TCP, executa handshake/subscrições e envia resultados aleatórios de torque e ângulo."
         ),
     )
-    parser.add_argument("--host", default="127.0.0.1", help="Endereço de bind TCP (padrão: 127.0.0.1).")
-    parser.add_argument("--port", type=int, default=4545, help="Porta base TCP da primeira controladora (padrão: 4545).")
-    parser.add_argument("--count", type=int, default=1, help="Quantidade de controladoras simuladas em portas sequenciais.")
+    parser.add_argument("--host", default=None, help="Endereço de bind TCP (padrão: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=None, help="Porta base TCP da primeira controladora (padrão: 4545).")
+    parser.add_argument("--count", type=int, default=None, help="Quantidade de controladoras simuladas em portas sequenciais (padrão: 1).")
     parser.add_argument(
         "--ports",
         default=None,
@@ -37,32 +56,53 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         default=None,
-        help="Arquivo JSON com lista de controladoras customizadas.",
+        help="Arquivo YAML (.yaml/.yml) ou JSON (.json) com definição de controladoras, estações e spindles.",
     )
-    parser.add_argument("--interval", type=float, default=2.0, help="Intervalo médio em segundos entre resultados (padrão: 2.0).")
-    parser.add_argument("--jitter", type=float, default=0.5, help="Variação aleatória máxima (+/-) do intervalo em segundos (padrão: 0.5).")
-    parser.add_argument("--torque-target", type=float, default=25.0, help="Torque nominal alvo em Nm (padrão: 25.0).")
-    parser.add_argument("--angle-target", type=float, default=120.0, help="Ângulo nominal alvo em graus (padrão: 120.0).")
-    parser.add_argument("--samples", type=int, default=100, help="Quantidade de amostras por curva MID 0900 (padrão: 100).")
-    parser.add_argument("--nok-rate", type=float, default=0.15, help="Probabilidade de resultado NOK entre 0 e 1 (padrão: 0.15).")
-    parser.add_argument("--alarm-rate", type=float, default=0.05, help="Probabilidade de alarme MID 0071 por ciclo (padrão: 0.05).")
-    parser.add_argument("--max-revision", type=int, default=6, help="Revisão máxima suportada no MID 0001/0002 (padrão: 6).")
+    parser.add_argument("--stations", type=int, default=None, help="Quantidade de estações por controladora (padrão: 1).")
+    parser.add_argument("--spindles", type=int, default=None, help="Quantidade de spindles por estação (padrão: 1).")
+    parser.add_argument(
+        "--station-mode",
+        default=None,
+        choices=("independent", "synchronized"),
+        help="Modo de geração de ciclos multi-spindle por estação (padrão: independent).",
+    )
+    parser.add_argument("--interval", type=float, default=None, help="Intervalo médio em segundos entre resultados (padrão: 2.0).")
+    parser.add_argument("--jitter", type=float, default=None, help="Variação aleatória máxima (+/-) do intervalo em segundos (padrão: 0.5).")
+    parser.add_argument("--torque-target", type=float, default=None, help="Torque nominal alvo em Nm (padrão: 25.0).")
+    parser.add_argument("--angle-target", type=float, default=None, help="Ângulo nominal alvo em graus (padrão: 120.0).")
+    parser.add_argument("--samples", type=int, default=None, help="Quantidade de amostras por curva MID 0900 (padrão: 100).")
+    parser.add_argument("--nok-rate", type=float, default=None, help="Probabilidade de resultado NOK entre 0 e 1 (padrão: 0.15).")
+    parser.add_argument("--alarm-rate", type=float, default=None, help="Probabilidade de alarme MID 0071 por ciclo (padrão: 0.05).")
+    parser.add_argument("--max-revision", type=int, default=None, help="Revisão máxima suportada no MID 0001/0002 (padrão: 6).")
     parser.add_argument(
         "--require-subscription",
         action="store_true",
-        help="Só inicia o envio de resultados após receber MID 0060/0008 (padrão: auto-stream após --auto-stream-delay se não houver subscrição).",
+        default=None,
+        help="Só inicia o envio de resultados após receber MID 0060/0008/0090/0100 (padrão: auto-stream).",
     )
     parser.add_argument(
         "--auto-stream-delay",
         type=float,
-        default=1.0,
-        help="Segundos após o handshake para iniciar envio automático caso o cliente não envie MID 0060/0008 (padrão: 1.0).",
+        default=None,
+        help="Segundos após o handshake para iniciar envio automático sem subscrição (padrão: 1.0).",
     )
-    parser.add_argument("--no-traces", action="store_true", help="Desabilita o envio de curvas MID 0900/0901.")
+    parser.add_argument(
+        "--no-traces",
+        action="store_true",
+        default=None,
+        help="Desabilita o envio de curvas MID 0900/0901.",
+    )
     parser.add_argument(
         "--send-operation-results",
         action="store_true",
+        default=None,
         help="Inclui MID 1201/1202 no modo automático (também suportado sob demanda via MID 0008).",
+    )
+    parser.add_argument(
+        "--send-multi-spindle",
+        action="store_true",
+        default=None,
+        help="Inclui MID 0091 e MID 0101 no modo automático para estações.",
     )
     parser.add_argument("--seed", type=int, default=None, help="Semente opcional para geração determinística.")
     parser.add_argument(
@@ -74,83 +114,157 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def load_configs_from_json(path: Path) -> list[ControllerConfig]:
-    """Carrega configurações de controladoras a partir de um arquivo JSON."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    items = raw["controllers"] if isinstance(raw, dict) and "controllers" in raw else raw
-    if not isinstance(items, list) or not items:
-        raise ValueError("O arquivo JSON deve conter uma lista não vazia de controladoras.")
-
-    configs: list[ControllerConfig] = []
-    for index, item in enumerate(items, start=1):
-        configs.append(
-            ControllerConfig(
-                name=str(item.get("name", f"Controller-{index}")),
-                host=str(item.get("host", "127.0.0.1")),
-                port=int(item.get("port", 4544 + index)),
-                cell_id=int(item.get("cell_id", index)),
-                channel_id=int(item.get("channel_id", 1)),
-                max_revision=int(item.get("max_revision", 6)),
-                result_interval_seconds=float(item.get("result_interval_seconds", 2.0)),
-                result_jitter_seconds=float(item.get("result_jitter_seconds", 0.5)),
-                torque_target=float(item.get("torque_target", 25.0)),
-                angle_target=float(item.get("angle_target", 120.0)),
-                batch_size=int(item.get("batch_size", 10)),
-                sample_count=int(item.get("sample_count", 100)),
-                sample_time_ms=int(item.get("sample_time_ms", 1)),
-                nok_probability=float(item.get("nok_probability", 0.15)),
-                alarm_probability=float(item.get("alarm_probability", 0.05)),
-                auto_stream_delay_seconds=float(item.get("auto_stream_delay_seconds", 1.0)),
-                require_subscription=bool(item.get("require_subscription", False)),
-                send_traces=bool(item.get("send_traces", True)),
-                send_operation_results=bool(item.get("send_operation_results", False)),
-                tool_serial_number=str(item.get("tool_serial_number", f"SIMTOOL{index:04d}")),
-                tool_model=str(item.get("tool_model", "ETV ST61-50")),
-                serial_number=str(item.get("serial_number", f"SIM{index:07d}")),
-                seed=item.get("seed"),
-            )
-        )
-    return configs
+def _extract_explicit_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    if args.host is not None:
+        overrides["host"] = args.host
+    if args.port is not None:
+        overrides["port"] = args.port
+    if args.ports is not None:
+        overrides["ports"] = [int(part.strip()) for part in args.ports.split(",") if part.strip()]
+    if args.station_mode is not None:
+        overrides["station_mode"] = args.station_mode
+    if args.interval is not None:
+        overrides["result_interval_seconds"] = args.interval
+    if args.jitter is not None:
+        overrides["result_jitter_seconds"] = args.jitter
+    if args.torque_target is not None:
+        overrides["torque_target"] = args.torque_target
+    if args.angle_target is not None:
+        overrides["angle_target"] = args.angle_target
+    if args.samples is not None:
+        overrides["sample_count"] = args.samples
+    if args.nok_rate is not None:
+        overrides["nok_probability"] = args.nok_rate
+    if args.alarm_rate is not None:
+        overrides["alarm_probability"] = args.alarm_rate
+    if args.max_revision is not None:
+        overrides["max_revision"] = args.max_revision
+    if args.require_subscription is True:
+        overrides["require_subscription"] = True
+    if args.auto_stream_delay is not None:
+        overrides["auto_stream_delay_seconds"] = args.auto_stream_delay
+    if args.no_traces is True:
+        overrides["send_traces"] = False
+    if args.send_operation_results is True:
+        overrides["send_operation_results"] = True
+    if args.send_multi_spindle is True:
+        overrides["send_multi_spindle_status"] = True
+        overrides["send_multi_spindle_results"] = True
+    if args.seed is not None:
+        overrides["seed"] = args.seed
+    return overrides
 
 
 def build_configs_from_args(args: argparse.Namespace) -> list[ControllerConfig]:
-    """Constrói a lista de configurações a partir dos argumentos CLI."""
+    """Constrói a lista de configurações a partir do arquivo --config e/ou argumentos CLI."""
     if args.config is not None:
-        return load_configs_from_json(args.config)
+        configs = load_configs_from_file(args.config)
+        overrides = _extract_explicit_overrides(args)
+        return apply_cli_overrides(configs, overrides)
+
+    host = args.host if args.host is not None else "127.0.0.1"
+    base_port = args.port if args.port is not None else 4545
+    count = max(1, args.count if args.count is not None else 1)
+    station_count = max(1, args.stations if args.stations is not None else 1)
+    spindle_count = max(1, args.spindles if args.spindles is not None else 1)
+    station_mode = StationMode(args.station_mode) if args.station_mode is not None else StationMode.INDEPENDENT
+    interval = args.interval if args.interval is not None else 2.0
+    jitter = args.jitter if args.jitter is not None else 0.5
+    torque_target = args.torque_target if args.torque_target is not None else 25.0
+    angle_target = args.angle_target if args.angle_target is not None else 120.0
+    samples = args.samples if args.samples is not None else 100
+    nok_rate = args.nok_rate if args.nok_rate is not None else 0.15
+    alarm_rate = args.alarm_rate if args.alarm_rate is not None else 0.05
+    max_revision = args.max_revision if args.max_revision is not None else 6
+    require_subscription = bool(args.require_subscription)
+    auto_stream_delay = args.auto_stream_delay if args.auto_stream_delay is not None else 1.0
+    send_traces = not bool(args.no_traces)
+    send_operation_results = bool(args.send_operation_results)
+    send_multi_spindle = bool(args.send_multi_spindle)
 
     if args.ports:
         ports = [int(part.strip()) for part in args.ports.split(",") if part.strip()]
     else:
-        count = max(1, args.count)
-        ports = [args.port + offset for offset in range(count)]
+        ports = [base_port + offset for offset in range(count)]
 
     configs: list[ControllerConfig] = []
     for index, port in enumerate(ports, start=1):
-        seed = (args.seed + index - 1) if args.seed is not None else None
+        ctrl_seed = (args.seed + index - 1) if args.seed is not None else None
+        ctrl_torque = torque_target + (index - 1) * 5.0
+        ctrl_angle = angle_target + (index - 1) * 15.0
+
+        stations: tuple[StationConfig, ...] = ()
+        if station_count > 1 or spindle_count > 1 or station_mode == StationMode.SYNCHRONIZED:
+            built_stations: list[StationConfig] = []
+            for st_idx in range(1, station_count + 1):
+                st_torque = ctrl_torque + (st_idx - 1) * 5.0
+                st_angle = ctrl_angle + (st_idx - 1) * 15.0
+                spindles: list[SpindleConfig] = []
+                for sp_idx in range(1, spindle_count + 1):
+                    sp_seed = (
+                        ctrl_seed + (st_idx - 1) * 100 + (sp_idx - 1)
+                        if ctrl_seed is not None
+                        else None
+                    )
+                    spindles.append(
+                        SpindleConfig(
+                            spindle_id=sp_idx,
+                            channel_id=sp_idx,
+                            name=f"Spindle-{sp_idx}",
+                            torque_target=st_torque + (sp_idx - 1) * 2.5,
+                            angle_target=st_angle + (sp_idx - 1) * 5.0,
+                            sample_count=samples,
+                            nok_probability=nok_rate,
+                            alarm_probability=alarm_rate,
+                            result_interval_seconds=interval,
+                            result_jitter_seconds=jitter,
+                            tool_serial_number=f"SIMTOOL{index:02d}S{st_idx:02d}P{sp_idx:02d}",
+                            seed=sp_seed,
+                        )
+                    )
+                built_stations.append(
+                    StationConfig(
+                        station_id=st_idx,
+                        name=f"Station {st_idx}",
+                        cell_id=st_idx if station_count > 1 else index,
+                        mode=station_mode,
+                        result_interval_seconds=interval,
+                        result_jitter_seconds=jitter,
+                        spindles=tuple(spindles),
+                    )
+                )
+            stations = tuple(built_stations)
+
         configs.append(
             ControllerConfig(
                 name=f"Controller-{index}",
-                host=args.host,
+                host=host,
                 port=port,
                 cell_id=index,
                 channel_id=1,
-                max_revision=args.max_revision,
-                result_interval_seconds=args.interval,
-                result_jitter_seconds=args.jitter,
-                torque_target=args.torque_target + (index - 1) * 5.0,
-                angle_target=args.angle_target + (index - 1) * 15.0,
-                sample_count=args.samples,
-                nok_probability=args.nok_rate,
-                alarm_probability=args.alarm_rate,
-                auto_stream_delay_seconds=args.auto_stream_delay,
-                require_subscription=args.require_subscription,
-                send_traces=not args.no_traces,
-                send_operation_results=args.send_operation_results,
+                max_revision=max_revision,
+                result_interval_seconds=interval,
+                result_jitter_seconds=jitter,
+                torque_target=ctrl_torque,
+                angle_target=ctrl_angle,
+                sample_count=samples,
+                nok_probability=nok_rate,
+                alarm_probability=alarm_rate,
+                auto_stream_delay_seconds=auto_stream_delay,
+                require_subscription=require_subscription,
+                send_traces=send_traces,
+                send_operation_results=send_operation_results,
                 tool_serial_number=f"SIMTOOL{index:04d}",
                 serial_number=f"SIM{index:07d}",
-                seed=seed,
+                seed=ctrl_seed,
+                stations=stations,
+                send_multi_spindle_status=send_multi_spindle,
+                send_multi_spindle_results=send_multi_spindle,
             )
         )
+
+    validate_controller_configs(configs)
     return configs
 
 
