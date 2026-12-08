@@ -1,0 +1,65 @@
+defaults:
+  host: "127.0.0.1"
+  max_revision: 6
+  result_interval_seconds: 2.0
+  result_jitter_seconds: 0.3
+  nok_probability: 0.1
+  alarm_probability: 0.05
+  require_subscription: false
+  send_traces: true
+
+controllers:
+  - name: "Line-A-MultiStation"
+    port: 4545
+    serial_number: "SIM1000001"
+    send_multi_spindle_status: true
+    send_multi_spindle_results: true
+    stations:
+      - station_id: 1
+        name: "Station-1-Sync"
+        cell_id: 1
+        mode: "synchronized"
+        result_interval_seconds: 1.5
+        spindles:
+          - spindle_id: 1
+            channel_id: 1
+            torque_target: 35.0
+            angle_target: 140.0
+            tool_serial_number: "TOOL-A1-01"
+          - spindle_id: 2
+            channel_id: 2
+            torque_target: 35.0
+            angle_target: 140.0
+            tool_serial_number: "TOOL-A1-02"
+          - spindle_id: 3
+            channel_id: 3
+            torque_target: 38.0
+            angle_target: 150.0
+            tool_serial_number: "TOOL-A1-03"
+      - station_id: 2
+        name: "Station-2-Indep"
+        cell_id: 2
+        mode: "independent"
+        spindles:
+          - spindle_id: 1
+            channel_id: 1
+            torque_target: 22.0
+            angle_target: 90.0
+            result_interval_seconds: 1.8
+            tool_serial_number: "TOOL-A2-01"
+          - spindle_id: 2
+            channel_id: 2
+            torque_target: 28.0
+            angle_target: 110.0
+            result_interval_seconds: 2.4
+            tool_serial_number: "TOOL-A2-02"
+
+  - name: "Line-B-Shorthand"
+    port: 4546
+    serial_number: "SIM1000002"
+    station_count: 2
+    spindles_per_station: 2
+    station_mode: "independent"
+    torque_target: 45.0
+    angle_target: 120.0
+    require_subscription: true
