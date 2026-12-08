@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import struct
-from typing import Iterable
+from typing import Iterable, Sequence
 
 
 HEADER_LENGTH = 20
@@ -51,9 +51,9 @@ class OpenProtocolHeader:
             revision = int(rev_slice) if rev_slice else 1
             no_ack_flag = text[11]
             station_slice = text[12:14].strip()
-            station_id = int(station_slice) if station_slice else 1
+            station_id = int(station_slice) if station_slice else 0
             spindle_slice = text[14:16].strip()
-            spindle_id = int(spindle_slice) if spindle_slice else 1
+            spindle_id = int(spindle_slice) if spindle_slice else 0
             seq_slice = text[16:18].strip()
             sequence_number = int(seq_slice) if seq_slice else 0
             num_parts_char = text[18]
@@ -86,8 +86,8 @@ class OpenProtocolHeader:
             f"{self.mid:04d}"
             f"{self.revision:03d}"
             f"{no_ack}"
-            f"{self.station_id:02d}"
-            f"{self.spindle_id:02d}"
+            f"{_clamp_int(self.station_id, 0, 99):02d}"
+            f"{_clamp_int(self.spindle_id, 0, 99):02d}"
             f"{seq_str}"
             f"{parts_str}"
             f"{part_str}"
@@ -147,8 +147,8 @@ def build_ascii_frame(
     *,
     revision: int = 1,
     no_ack_flag: str = " ",
-    station_id: int = 1,
-    spindle_id: int = 1,
+    station_id: int = 0,
+    spindle_id: int = 0,
     sequence_number: int = 0,
     number_of_parts: int = 0,
     part_number: int = 0,
@@ -286,6 +286,7 @@ def build_mid0002(
     station_id: int = 1,
     station_name: str = "Station 1",
     client_id: int = 1,
+    spindle_id: int | None = None,
 ) -> bytes:
     """Constrói MID 0002 (Communication Start Acknowledge) nas revisões 1 a 6."""
     effective_revision = _clamp_int(revision, 1, 6)
@@ -339,7 +340,7 @@ def build_mid0002(
         "".join(parts),
         revision=effective_revision,
         station_id=station_id,
-        spindle_id=channel_id,
+        spindle_id=channel_id if spindle_id is None else spindle_id,
     )
 
 
@@ -456,6 +457,8 @@ def build_mid0061(
     tool_serial_number: str = "SIMTOOL0001",
     no_ack: bool = False,
     sequence_number: int = 0,
+    station_id: int | None = None,
+    spindle_id: int | None = None,
 ) -> bytes:
     """Constrói MID 0061 (Last Tightening Result) contendo medições de torque e ângulo (Rev 1, 2-6 ou 999)."""
     now = timestamp or datetime.now()
@@ -474,6 +477,8 @@ def build_mid0061(
 
     tq_id_10 = tightening_id % 10_000_000_000
     no_ack_char = "1" if no_ack else " "
+    hdr_station = cell_id if station_id is None else station_id
+    hdr_spindle = channel_id if spindle_id is None else spindle_id
 
     if revision == 999:
         payload = (
@@ -497,8 +502,8 @@ def build_mid0061(
             payload,
             revision=999,
             no_ack_flag=no_ack_char,
-            station_id=cell_id,
-            spindle_id=channel_id,
+            station_id=hdr_station,
+            spindle_id=hdr_spindle,
             sequence_number=sequence_number,
         )
 
@@ -535,8 +540,8 @@ def build_mid0061(
             payload,
             revision=1,
             no_ack_flag=no_ack_char,
-            station_id=cell_id,
-            spindle_id=channel_id,
+            station_id=hdr_station,
+            spindle_id=hdr_spindle,
             sequence_number=sequence_number,
         )
 
@@ -607,8 +612,8 @@ def build_mid0061(
         payload,
         revision=effective_revision,
         no_ack_flag=no_ack_char,
-        station_id=cell_id,
-        spindle_id=channel_id,
+        station_id=hdr_station,
+        spindle_id=hdr_spindle,
         sequence_number=sequence_number,
     )
 
@@ -633,12 +638,14 @@ def build_mid0065(
     station_id: int = 1,
     station_name: str = "Station 1",
     channel_id: int = 1,
+    spindle_id: int | None = None,
 ) -> bytes:
     """Constrói MID 0065 (Old Tightening Result Upload Reply) em resposta ao MID 0064."""
     ts_str = format_timestamp(timestamp or datetime.now())
     tq_id_10 = tightening_id % 10_000_000_000
     tq_val = _clamp_int(round(final_torque * 100), 0, 999999)
     ang_val = _clamp_int(round(final_angle), 0, 99999)
+    hdr_spindle = channel_id if spindle_id is None else spindle_id
 
     if revision <= 1:
         payload = "".join(
@@ -656,7 +663,7 @@ def build_mid0065(
                 f"11{_clamp_int(batch_status, 0, 2):01d}",
             ]
         )
-        return build_ascii_frame(65, payload, revision=1, station_id=station_id, spindle_id=channel_id)
+        return build_ascii_frame(65, payload, revision=1, station_id=station_id, spindle_id=hdr_spindle)
 
     payload = "".join(
         [
@@ -700,7 +707,7 @@ def build_mid0065(
             f"38{_pad_ascii(station_name, 25)}",
         ]
     )
-    return build_ascii_frame(65, payload, revision=_clamp_int(revision, 2, 6), station_id=station_id, spindle_id=channel_id)
+    return build_ascii_frame(65, payload, revision=_clamp_int(revision, 2, 6), station_id=station_id, spindle_id=hdr_spindle)
 
 
 def build_mid0071(
@@ -746,6 +753,148 @@ def build_mid0071(
         no_ack_flag=no_ack_char,
         station_id=station_id,
         spindle_id=spindle_id,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MultiSpindleEntry:
+    """Medição consolidada de um spindle individual para mensagens MID 0091 e MID 0101."""
+
+    spindle_number: int
+    channel_id: int
+    overall_status: int
+    torque_status: int = 1
+    final_torque: float = 0.0
+    angle_status: int = 1
+    final_angle: float = 0.0
+
+
+def build_mid0091(
+    *,
+    sync_tightening_id: int,
+    timestamp: datetime | None,
+    sync_overall_status: int,
+    spindles: Sequence[MultiSpindleEntry],
+    revision: int = 1,
+    station_id: int = 1,
+    spindle_id: int = 0,
+    no_ack: bool = False,
+    sequence_number: int = 0,
+) -> bytes:
+    """Constrói MID 0091 (Multi-spindle status) na revisão 1."""
+    if not spindles:
+        raise ValueError("MID 0091 exige ao menos 1 spindle.")
+
+    ts_str = format_timestamp(timestamp or datetime.now())
+    spindle_list = "".join(
+        f"{_clamp_int(entry.spindle_number, 1, 99):02d}"
+        f"{_clamp_int(entry.channel_id, 1, 99):02d}"
+        f"{1 if entry.overall_status == 1 else 0:01d}"
+        for entry in spindles
+    )
+    payload = (
+        f"01{_clamp_int(len(spindles), 1, 99):02d}"
+        f"02{sync_tightening_id % 65536:05d}"
+        f"03{ts_str}"
+        f"04{1 if sync_overall_status == 1 else 0:01d}"
+        f"05{spindle_list}"
+    )
+    return build_ascii_frame(
+        91,
+        payload,
+        revision=1 if revision <= 1 else _clamp_int(revision, 1, 1),
+        no_ack_flag="1" if no_ack else " ",
+        station_id=station_id,
+        spindle_id=spindle_id,
+        sequence_number=sequence_number,
+    )
+
+
+def build_mid0101(
+    *,
+    revision: int = 1,
+    vin: str = "VIN00000000000001",
+    job_id: int = 1,
+    parameter_set_id: int = 1,
+    batch_size: int = 10,
+    batch_counter: int = 1,
+    batch_status: int = 1,
+    torque_min_limit: float = 10.0,
+    torque_max_limit: float = 20.0,
+    torque_target: float = 15.0,
+    angle_min_limit: float = 30.0,
+    angle_max_limit: float = 180.0,
+    angle_target: float = 90.0,
+    pset_change_date: datetime | None = None,
+    timestamp: datetime | None = None,
+    sync_tightening_id: int = 1,
+    sync_overall_status: int = 1,
+    spindles: Sequence[MultiSpindleEntry] = (),
+    system_subtype: int = 1,
+    station_id: int = 1,
+    spindle_id: int = 0,
+    no_ack: bool = False,
+    sequence_number: int = 0,
+) -> bytes:
+    """Constrói MID 0101 (Multi-spindle result) nas revisões 1 a 4."""
+    if not spindles:
+        raise ValueError("MID 0101 exige ao menos 1 spindle.")
+
+    effective_revision = _clamp_int(revision, 1, 4)
+    now = timestamp or datetime.now()
+    ts_str = format_timestamp(now)
+    pset_ts_str = format_timestamp(pset_change_date or now)
+
+    tq_min = _clamp_int(round(torque_min_limit * 100), 0, 999999)
+    tq_max = _clamp_int(round(torque_max_limit * 100), 0, 999999)
+    tq_tgt = _clamp_int(round(torque_target * 100), 0, 999999)
+
+    ang_min = _clamp_int(round(angle_min_limit), 0, 99999)
+    ang_max = _clamp_int(round(angle_max_limit), 0, 99999)
+    ang_tgt = _clamp_int(round(angle_target), 0, 99999)
+
+    spindle_blocks = "".join(
+        f"{_clamp_int(entry.spindle_number, 1, 99):02d}"
+        f"{_clamp_int(entry.channel_id, 1, 99):02d}"
+        f"{1 if entry.overall_status == 1 else 0:01d}"
+        f"{_clamp_int(entry.torque_status, 0, 2):01d}"
+        f"{_clamp_int(round(entry.final_torque * 100), 0, 999999):06d}"
+        f"{_clamp_int(entry.angle_status, 0, 2):01d}"
+        f"{_clamp_int(round(entry.final_angle), 0, 99999):05d}"
+        for entry in spindles
+    )
+
+    parts = [
+        f"01{_clamp_int(len(spindles), 1, 99):02d}",
+        f"02{_pad_ascii(vin, 25)}",
+        f"03{_clamp_int(job_id, 0, 99):02d}",
+        f"04{_clamp_int(parameter_set_id, 0, 999):03d}",
+        f"05{_clamp_int(batch_size, 0, 9999):04d}",
+        f"06{_clamp_int(batch_counter, 0, 9999):04d}",
+        f"07{_clamp_int(batch_status, 0, 2):01d}",
+        f"08{tq_min:06d}",
+        f"09{tq_max:06d}",
+        f"10{tq_tgt:06d}",
+        f"11{ang_min:05d}",
+        f"12{ang_max:05d}",
+        f"13{ang_tgt:05d}",
+        f"14{pset_ts_str}",
+        f"15{ts_str}",
+        f"16{sync_tightening_id % 65536:05d}",
+        f"17{1 if sync_overall_status == 1 else 0:01d}",
+        f"18{spindle_blocks}",
+    ]
+    if effective_revision >= 4:
+        parts.append(f"19{_clamp_int(system_subtype, 0, 999):03d}")
+
+    return build_ascii_frame(
+        101,
+        "".join(parts),
+        revision=effective_revision,
+        no_ack_flag="1" if no_ack else " ",
+        station_id=station_id,
+        spindle_id=spindle_id,
+        sequence_number=sequence_number,
     )
 
 
@@ -857,6 +1006,7 @@ def build_mid1201(
     station_id: int = 1,
     spindle_id: int = 1,
     no_ack: bool = False,
+    object_statuses: Sequence[tuple[int, int]] | None = None,
 ) -> bytes:
     """Constrói MID 1201 (Operation Result Overall Data)."""
     fields = [
@@ -864,7 +1014,17 @@ def build_mid1201(
         VariableField(1000, "UI", 0, 0, f"{_clamp_int(parameter_set_id, 0, 999):03d}"),
     ]
     status_char = "1" if tightening_status == 1 else "0"
-    objects_part = f"{1:03d}{_clamp_int(object_id, 0, 9999):04d}{status_char}" if total_messages > 1 else "000"
+    if total_messages > 1:
+        if object_statuses:
+            entries = "".join(
+                f"{_clamp_int(obj_id, 0, 9999):04d}{1 if status == 1 else 0}"
+                for obj_id, status in object_statuses
+            )
+            objects_part = f"{len(object_statuses):03d}{entries}"
+        else:
+            objects_part = f"{1:03d}{_clamp_int(object_id, 0, 9999):04d}{status_char}"
+    else:
+        objects_part = "000"
 
     payload = (
         f"{_clamp_int(total_messages, 1, 999):03d}"

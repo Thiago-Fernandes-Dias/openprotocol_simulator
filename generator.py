@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import math
 import random
+from typing import Callable
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +41,31 @@ class TighteningResult:
     torque_coefficient_division: int
     angle_coefficient_division: int
     sample_time_ms: int
+    station_id: int = 1
+    station_name: str = "Station 1"
+    spindle_id: int = 1
+    tool_serial_number: str = "SIMTOOL0001"
+    sync_tightening_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MultiSpindleCycleResult:
+    """Resultado consolidado de um ciclo multi-spindle de uma estação."""
+
+    station_id: int
+    station_name: str
+    cell_id: int
+    sync_tightening_id: int
+    timestamp: datetime
+    pset_change_date: datetime
+    vin: str
+    job_id: int
+    parameter_set_id: int
+    batch_size: int
+    batch_counter: int
+    batch_status: int
+    sync_overall_status: int
+    spindle_results: tuple[TighteningResult, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,9 +116,18 @@ class RandomTighteningGenerator:
         sample_time_ms: int = 1,
         nok_probability: float = 0.15,
         seed: int | None = None,
+        station_id: int | None = None,
+        station_name: str | None = None,
+        spindle_id: int | None = None,
+        tool_serial_number: str = "SIMTOOL0001",
+        id_allocator: Callable[[], int] | None = None,
     ) -> None:
         self._cell_id = cell_id
         self._channel_id = channel_id
+        self._station_id = station_id if station_id is not None else max(1, min(99, cell_id))
+        self._station_name = station_name or f"Station {cell_id}"
+        self._spindle_id = spindle_id if spindle_id is not None else max(1, min(99, channel_id))
+        self._tool_serial_number = tool_serial_number
         self._controller_name = controller_name
         self._torque_target = max(1.0, torque_target)
         self._torque_tolerance_ratio = max(0.05, torque_tolerance_ratio)
@@ -103,18 +138,35 @@ class RandomTighteningGenerator:
         self._sample_time_ms = max(1, sample_time_ms)
         self._nok_probability = max(0.0, min(1.0, nok_probability))
         self._rng = random.Random(seed)
+        self._id_allocator = id_allocator
         self._tightening_id = self._rng.randint(1000, 9999)
         self._batch_counter = 0
         self._pset_change_date = datetime.now()
-        self._vin_prefix = f"CHASSIS{cell_id:02d}{channel_id:02d}"
+        self._vin_prefix = f"CH{self._station_id:02d}{self._spindle_id:02d}{cell_id:02d}{channel_id:02d}"
 
-    def next_result(self) -> TighteningResult:
+    def next_result(
+        self,
+        *,
+        timestamp: datetime | None = None,
+        vin: str | None = None,
+        job_id: int | None = None,
+        parameter_set_id: int | None = None,
+        batch_counter: int | None = None,
+        batch_status: int | None = None,
+        sync_tightening_id: int | None = None,
+    ) -> TighteningResult:
         """Gera o próximo resultado aleatório de aperto incluindo curvas de torque e ângulo."""
-        self._tightening_id += 1
-        now = datetime.now()
+        if self._id_allocator is not None:
+            tightening_id = self._id_allocator()
+            self._tightening_id = tightening_id
+        else:
+            self._tightening_id += 1
+            tightening_id = self._tightening_id
 
-        pset_id = self._rng.randint(1, 5)
-        job_id = self._rng.randint(1, 3)
+        now = timestamp or datetime.now()
+
+        effective_pset_id = parameter_set_id if parameter_set_id is not None else self._rng.randint(1, 5)
+        effective_job_id = job_id if job_id is not None else self._rng.randint(1, 3)
 
         torque_target = round(self._torque_target * self._rng.uniform(0.9, 1.1), 2)
         torque_min = round(torque_target * (1.0 - self._torque_tolerance_ratio), 2)
@@ -147,13 +199,22 @@ class RandomTighteningGenerator:
         angle_status = _evaluate_status(final_angle, angle_min, angle_max)
         tightening_status = 1 if (torque_status == 1 and angle_status == 1) else 0
 
-        if tightening_status == 1:
-            self._batch_counter += 1
-            if self._batch_counter > self._batch_size:
-                self._batch_counter = 1
-        batch_status = 1 if (tightening_status == 1 and self._batch_counter == self._batch_size) else (1 if tightening_status == 1 else 0)
+        if batch_counter is not None:
+            effective_batch_counter = batch_counter
+        else:
+            if tightening_status == 1:
+                self._batch_counter += 1
+                if self._batch_counter > self._batch_size:
+                    self._batch_counter = 1
+            effective_batch_counter = self._batch_counter
 
-        vin = f"{self._vin_prefix}{self._tightening_id:08d}"
+        effective_batch_status = (
+            batch_status
+            if batch_status is not None
+            else (1 if tightening_status == 1 else 0)
+        )
+
+        effective_vin = vin if vin is not None else f"{self._vin_prefix}{tightening_id:08d}"
         torque_coeff = 100
         angle_coeff = 10
         torque_samples, angle_samples = self._generate_curves(
@@ -164,18 +225,18 @@ class RandomTighteningGenerator:
         )
 
         return TighteningResult(
-            tightening_id=self._tightening_id,
+            tightening_id=tightening_id,
             timestamp=now,
             pset_change_date=self._pset_change_date,
             cell_id=self._cell_id,
             channel_id=self._channel_id,
             controller_name=self._controller_name,
-            vin=vin,
-            job_id=job_id,
-            parameter_set_id=pset_id,
+            vin=effective_vin,
+            job_id=effective_job_id,
+            parameter_set_id=effective_pset_id,
             batch_size=self._batch_size,
-            batch_counter=self._batch_counter,
-            batch_status=batch_status,
+            batch_counter=effective_batch_counter,
+            batch_status=effective_batch_status,
             tightening_status=tightening_status,
             torque_status=torque_status,
             angle_status=angle_status,
@@ -192,6 +253,11 @@ class RandomTighteningGenerator:
             torque_coefficient_division=torque_coeff,
             angle_coefficient_division=angle_coeff,
             sample_time_ms=self._sample_time_ms,
+            station_id=self._station_id,
+            station_name=self._station_name,
+            spindle_id=self._spindle_id,
+            tool_serial_number=self._tool_serial_number,
+            sync_tightening_id=sync_tightening_id,
         )
 
     def next_alarm(self) -> AlarmEvent:
